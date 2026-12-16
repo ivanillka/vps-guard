@@ -666,7 +666,10 @@ mod tests {
 
     #[test]
     fn run_cmd_times_out() {
-        let r = run_cmd_with_timeout("sleep", &["2"], Duration::from_millis(200));
+        let timeout = Duration::from_millis(200);
+        let start = Instant::now();
+        let r = run_cmd_with_timeout("sleep", &["2"], timeout);
+        let elapsed = start.elapsed();
         match r {
             CmdOutcome::Timeout(msg) => {
                 assert!(msg.contains("timed out"));
@@ -677,21 +680,31 @@ mod tests {
             }
             other => panic!("expected Timeout, got {other:?}"),
         }
+        assert!(
+            elapsed < timeout + Duration::from_secs(1),
+            "kill+report should finish within timeout+1s, took {elapsed:?}"
+        );
     }
 
     #[test]
     fn run_cmd_large_stdout_does_not_timeout() {
         // >64 KiB fills the pipe; without concurrent drain this would hang and
-        // be killed as Timeout.
+        // be killed as Timeout. Pipeline also exercises process-group cleanup.
+        let start = Instant::now();
         let r = run_cmd_with_timeout(
-            "head",
-            &["-c", "200000", "/dev/zero"],
+            "sh",
+            &["-c", "yes x | head -c 200000"],
             Duration::from_secs(5),
         );
+        let elapsed = start.elapsed();
         match r {
-            CmdOutcome::Output(s) => assert!(s.len() >= 200_000),
+            CmdOutcome::Output(s) => assert!(s.len() >= 200_000, "got {} bytes", s.len()),
             other => panic!("expected Output for large stdout, got {other:?}"),
         }
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "large stdout should complete promptly, not hit the 5s timeout; took {elapsed:?}"
+        );
     }
 
     #[test]
