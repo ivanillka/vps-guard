@@ -28,9 +28,12 @@ pub fn stale_or_missing(ctx: &CheckContext) -> CheckResult {
         .unwrap_or(0);
 
     let mut newest: Option<(PathBuf, u64)> = None;
+    let mut walk_capped = false;
     for dir in &existing {
         let mut files = Vec::new();
-        walk_files(dir, &mut files);
+        if walk_files(dir, &mut files) {
+            walk_capped = true;
+        }
         for f in files {
             if let Ok(meta) = std::fs::metadata(&f) {
                 if let Ok(modified) = meta.modified() {
@@ -45,8 +48,10 @@ pub fn stale_or_missing(ctx: &CheckContext) -> CheckResult {
         }
     }
 
+    let cap_note = walk_capped.then(|| "walk capped at 50000 entries".to_string());
+
     let Some((path, ts)) = newest else {
-        return CheckResult::finding(Finding::new(
+        let mut result = CheckResult::finding(Finding::new(
             "VG-BAK-001",
             "Backup missing or older than 7 days",
             Severity::Medium,
@@ -62,11 +67,15 @@ pub fn stale_or_missing(ctx: &CheckContext) -> CheckResult {
             "Write a fresh backup into a common backup directory",
             vec![],
         ));
+        if let Some(n) = cap_note {
+            result.notes.push(n);
+        }
+        return result;
     };
 
     if now.saturating_sub(ts) > MAX_AGE_SECS {
         let age_days = now.saturating_sub(ts) / 86_400;
-        return CheckResult::finding(Finding::new(
+        let mut result = CheckResult::finding(Finding::new(
             "VG-BAK-001",
             "Backup missing or older than 7 days",
             Severity::Medium,
@@ -78,21 +87,45 @@ pub fn stale_or_missing(ctx: &CheckContext) -> CheckResult {
             "Run your backup job; keep newest backup file under 7 days old",
             vec![],
         ));
+        if let Some(n) = cap_note {
+            result.notes.push(n);
+        }
+        return result;
     }
 
+    if let Some(n) = cap_note {
+        return CheckResult::note(n);
+    }
     CheckResult::empty()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, SystemTime};
 
     #[test]
     fn stale_backup_finding() {
-        let mut root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        root.push("tests/fixtures/host-a");
-        let r = stale_or_missing(&CheckContext::new(root));
+        // Private fixture: rewriting tracked mtimes dirties shared checkouts.
+        let tmp = std::env::temp_dir().join(format!("vps-guard-bak-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let bak = tmp.join("var/backups");
+        std::fs::create_dir_all(&bak).unwrap();
+        let dump = bak.join("dump.sql");
+        std::fs::write(&dump, "data\n").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(10 * 86_400);
+        filetime_set_mtime(&dump, old);
+        let r = stale_or_missing(&CheckContext::new(&tmp));
+        let _ = std::fs::remove_dir_all(&tmp);
         assert_eq!(r.findings.len(), 1);
         assert_eq!(r.findings[0].id, "VG-BAK-001");
+    }
+
+    fn filetime_set_mtime(path: &std::path::Path, when: SystemTime) {
+        let file = std::fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("open backup fixture");
+        file.set_modified(when).expect("set mtime");
     }
 }

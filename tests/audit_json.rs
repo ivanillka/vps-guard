@@ -40,4 +40,27 @@ fn audit_root_fixtures_json() {
     assert!(ids.contains(&"VG-SSH-001"));
     assert!(ids.contains(&"VG-FW-001"));
     assert!(ids.contains(&"VG-DOC-001"));
+    // Critical outranks high even when local score (60) is below public high (70).
+    assert_eq!(ids[0], "VG-DOC-001");
+
+    let text = Command::new(bin)
+        .args([
+            "audit",
+            "--root",
+            root.to_str().unwrap(),
+            "--format",
+            "text",
+            "--min-severity",
+            "info",
+            "--fail-on",
+            "none",
+        ])
+        .output()
+        .expect("run vps-guard text");
+    assert!(text.status.success());
+    let text_out = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        text_out.contains("ONE FIX TODAY: VG-DOC-001"),
+        "ONE FIX TODAY should be VG-DOC-001; got:\n{text_out}"
+    );
 }

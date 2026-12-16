@@ -43,7 +43,7 @@ Defaults: `--format text`, `--min-severity low`, `--fail-on high`.
 | info | 5 |
 
 Exposure multipliers: public `1.0`, local `0.6`, unknown `0.8`.  
-`score = round(weight * multiplier)`. **ONE FIX TODAY** = highest score (tie: first by id).
+`score = round(weight * multiplier)`. **ONE FIX TODAY** = first by severity (critical > high > medium > low > info), then score, then id.
 
 ## Checks
 

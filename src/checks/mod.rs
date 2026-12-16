@@ -12,8 +12,10 @@ mod users;
 mod web;
 
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -201,29 +203,105 @@ impl CheckContext {
                 mock.display()
             ));
         }
-        match Command::new(program).args(args).output() {
-            Ok(out) => {
-                let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
-                if !out.stderr.is_empty() {
-                    if !s.is_empty() && !s.ends_with('\n') {
-                        s.push('\n');
-                    }
-                    s.push_str(&String::from_utf8_lossy(&out.stderr));
-                }
-                CmdOutcome::Output(s)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                CmdOutcome::Missing(format!("{program} not found"))
-            }
-            Err(e) => CmdOutcome::Error(format!("{program}: {e}")),
-        }
+        run_cmd_with_timeout(program, args, Duration::from_secs(5))
     }
 }
 
+#[derive(Debug)]
 pub enum CmdOutcome {
     Output(String),
     Missing(String),
     Error(String),
+    Timeout(String),
+}
+
+/// Spawn `program`, wait up to `timeout`, kill on expiry. stdin is /dev/null.
+///
+/// stdout/stderr are drained on reader threads so a child that writes more than
+/// the pipe buffer cannot block forever and be misreported as a timeout.
+pub fn run_cmd_with_timeout(program: &str, args: &[&str], timeout: Duration) -> CmdOutcome {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Own process group so timeout kill covers grandchildren (e.g. `sh -c`).
+        cmd.process_group(0);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return CmdOutcome::Missing(format!("{program} not found"));
+        }
+        Err(e) => return CmdOutcome::Error(format!("{program}: {e}")),
+    };
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut out) = stdout {
+            let _ = out.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut err) = stderr {
+            let _ = err.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let timed_out = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break false,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    #[cfg(unix)]
+                    {
+                        // Negative pid: signal the child's process group.
+                        unsafe {
+                            extern "C" {
+                                fn kill(pid: i32, sig: i32) -> i32;
+                            }
+                            let _ = kill(-(child.id() as i32), 9);
+                        }
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break true;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return CmdOutcome::Error(format!("{program}: {e}"));
+            }
+        }
+    };
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    if timed_out {
+        return CmdOutcome::Timeout(format!("{program} timed out after {timeout:?}"));
+    }
+
+    let mut s = String::from_utf8_lossy(&stdout).into_owned();
+    if !stderr.is_empty() {
+        if !s.is_empty() && !s.ends_with('\n') {
+            s.push('\n');
+        }
+        s.push_str(&String::from_utf8_lossy(&stderr));
+    }
+    CmdOutcome::Output(s)
 }
 
 pub struct CheckMeta {
@@ -441,7 +519,12 @@ pub fn expand_glob(ctx: &CheckContext, pattern: &str) -> Vec<PathBuf> {
             for cur in &currents {
                 if let Ok(rd) = std::fs::read_dir(cur) {
                     for ent in rd.flatten() {
-                        if ent.path().is_dir() {
+                        let ft = match ent.file_type() {
+                            Ok(ft) => ft,
+                            Err(_) => continue,
+                        };
+                        // Do not follow symlinks into target directories.
+                        if ft.is_dir() && !ft.is_symlink() {
                             next.push(ent.path());
                         }
                     }
@@ -465,17 +548,174 @@ pub fn is_world_readable(meta: &std::fs::Metadata) -> bool {
     meta.permissions().mode() & 0o004 != 0
 }
 
-pub fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) {
+const WALK_MAX_DEPTH: usize = 6;
+const WALK_MAX_ENTRIES: usize = 50_000;
+
+const WALK_SKIP_DIRS: &[&str] = &[
+    "node_modules",
+    ".git",
+    ".cache",
+    ".npm",
+    ".cargo",
+    ".rustup",
+    "target",
+    ".local",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "dist",
+    "build",
+];
+
+/// Recursively collect regular files. Skips symlinks, skip-list dirs, depth > 6,
+/// and stops after 50_000 visited entries. Returns true if the entry cap was hit.
+pub fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) -> bool {
+    let mut visited = 0usize;
+    let mut capped = false;
+    walk_files_inner(dir, out, 0, &mut visited, &mut capped);
+    capped
+}
+
+fn walk_files_inner(
+    dir: &Path,
+    out: &mut Vec<PathBuf>,
+    depth: usize,
+    visited: &mut usize,
+    capped: &mut bool,
+) {
+    if *capped {
+        return;
+    }
     let rd = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(_) => return,
     };
     for ent in rd.flatten() {
+        if *visited >= WALK_MAX_ENTRIES {
+            *capped = true;
+            return;
+        }
+        *visited += 1;
+
+        let ft = match ent.file_type() {
+            Ok(ft) => ft,
+            Err(_) => continue,
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let p = ent.path();
-        if p.is_dir() {
-            walk_files(&p, out);
-        } else if p.is_file() {
+        if ft.is_dir() {
+            let name = ent.file_name();
+            let name = name.to_string_lossy();
+            if WALK_SKIP_DIRS.iter().any(|s| *s == name.as_ref()) {
+                continue;
+            }
+            if depth < WALK_MAX_DEPTH {
+                walk_files_inner(&p, out, depth + 1, visited, capped);
+                if *capped {
+                    return;
+                }
+            }
+        } else if ft.is_file() {
             out.push(p);
         }
+    }
+}
+
+/// Severity desc, then score desc, then id asc.
+pub fn cmp_findings(a: &Finding, b: &Finding) -> std::cmp::Ordering {
+    b.severity
+        .cmp(&a.severity)
+        .then_with(|| b.score.cmp(&a.score))
+        .then_with(|| a.id.cmp(&b.id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn critical_local_sorts_before_high_public() {
+        let critical = Finding::new(
+            "VG-DOC-001",
+            "docker.sock",
+            Severity::Critical,
+            Exposure::Local,
+            vec![],
+            "fix",
+            vec![],
+        );
+        let high = Finding::new(
+            "VG-SSH-001",
+            "PermitRootLogin",
+            Severity::High,
+            Exposure::Public,
+            vec![],
+            "fix",
+            vec![],
+        );
+        assert_eq!(critical.score, 60);
+        assert_eq!(high.score, 70);
+        assert!(critical.severity > high.severity);
+        let mut findings = [high.clone(), critical.clone()];
+        findings.sort_by(cmp_findings);
+        assert_eq!(findings[0].id, "VG-DOC-001");
+        assert_eq!(findings[1].id, "VG-SSH-001");
+    }
+
+    #[test]
+    fn run_cmd_times_out() {
+        let r = run_cmd_with_timeout("sleep", &["2"], Duration::from_millis(200));
+        match r {
+            CmdOutcome::Timeout(msg) => {
+                assert!(msg.contains("timed out"));
+                assert!(
+                    msg.contains("200ms"),
+                    "timeout text should reflect arg: {msg}"
+                );
+            }
+            other => panic!("expected Timeout, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_cmd_large_stdout_does_not_timeout() {
+        // >64 KiB fills the pipe; without concurrent drain this would hang and
+        // be killed as Timeout.
+        let r = run_cmd_with_timeout(
+            "head",
+            &["-c", "200000", "/dev/zero"],
+            Duration::from_secs(5),
+        );
+        match r {
+            CmdOutcome::Output(s) => assert!(s.len() >= 200_000),
+            other => panic!("expected Output for large stdout, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn walk_files_skips_symlink_dirs() {
+        let tmp = std::env::temp_dir().join(format!("vps-guard-walk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("real")).unwrap();
+        std::fs::write(tmp.join("real/a.env"), "x").unwrap();
+        std::fs::create_dir_all(tmp.join("node_modules")).unwrap();
+        std::fs::write(tmp.join("node_modules/b.env"), "y").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let _ = symlink(tmp.join("real"), tmp.join("link"));
+        }
+        let mut files = Vec::new();
+        let capped = walk_files(&tmp, &mut files);
+        assert!(!capped);
+        let names: Vec<_> = files
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        assert!(names.contains(&"a.env".to_string()));
+        assert!(!names.contains(&"b.env".to_string()));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -1,6 +1,6 @@
 mod checks;
 
-use checks::{all_checks, run_checks, CheckContext, Finding, Severity};
+use checks::{all_checks, cmp_findings, run_checks, CheckContext, Finding, Severity};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use std::io::Write;
@@ -178,12 +178,7 @@ fn run_audit(
         .into_iter()
         .filter(|f| f.severity >= min)
         .collect();
-    findings.sort_by(|a, b| {
-        b.score
-            .cmp(&a.score)
-            .then_with(|| a.id.cmp(&b.id))
-            .then_with(|| a.title.cmp(&b.title))
-    });
+    findings.sort_by(cmp_findings);
 
     let checks_run: Vec<String> = all_checks()
         .iter()
@@ -267,15 +262,12 @@ fn run_audit(
 }
 
 fn one_fix_today(findings: &[Finding]) -> Option<OneFix> {
-    // Highest score wins; on tie, lexicographically first id.
-    findings
-        .iter()
-        .max_by(|a, b| a.score.cmp(&b.score).then_with(|| b.id.cmp(&a.id)))
-        .map(|f| OneFix {
-            id: f.id.clone(),
-            title: f.title.clone(),
-            score: f.score,
-        })
+    // First after severity-then-score-then-id sort (critical outranks high).
+    findings.first().map(|f| OneFix {
+        id: f.id.clone(),
+        title: f.title.clone(),
+        score: f.score,
+    })
 }
 
 fn hostname_for(root: &std::path::Path) -> String {

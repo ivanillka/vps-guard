@@ -182,7 +182,7 @@ fn containers(ctx: &CheckContext) -> Result<Vec<ContainerInfo>, String> {
 
     let ids = match ctx.cmd_or_mock("docker-ps", "docker", &["ps", "-q"]) {
         CmdOutcome::Output(s) => s,
-        CmdOutcome::Missing(n) | CmdOutcome::Error(n) => {
+        CmdOutcome::Missing(n) | CmdOutcome::Error(n) | CmdOutcome::Timeout(n) => {
             return Err(format!("VG-DOC: {n}"));
         }
     };
@@ -194,7 +194,7 @@ fn containers(ctx: &CheckContext) -> Result<Vec<ContainerInfo>, String> {
     args.extend(ids);
     let out = match ctx.cmd_or_mock("docker-inspect.json", "docker", &args) {
         CmdOutcome::Output(s) => s,
-        CmdOutcome::Missing(n) | CmdOutcome::Error(n) => {
+        CmdOutcome::Missing(n) | CmdOutcome::Error(n) | CmdOutcome::Timeout(n) => {
             return Err(format!("VG-DOC: {n}"));
         }
     };

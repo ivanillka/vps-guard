@@ -19,12 +19,16 @@ pub fn world_readable_env(ctx: &CheckContext) -> CheckResult {
 
     let mut seen = std::collections::HashSet::new();
     let mut evidence = Vec::new();
+    let mut notes = Vec::new();
+    let mut walk_capped = false;
     for root in walk_roots {
         if !seen.insert(root.display().to_string()) {
             continue;
         }
         let mut files = Vec::new();
-        walk_files(&root, &mut files);
+        if walk_files(&root, &mut files) {
+            walk_capped = true;
+        }
         for f in files {
             let name = f.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if name != ".env" {
@@ -52,11 +56,22 @@ pub fn world_readable_env(ctx: &CheckContext) -> CheckResult {
         }
     }
 
-    if evidence.is_empty() {
-        return CheckResult::empty();
+    if walk_capped {
+        notes.push("walk capped at 50000 entries".into());
     }
 
-    CheckResult::finding(Finding::new(
+    if evidence.is_empty() {
+        return if notes.is_empty() {
+            CheckResult::empty()
+        } else {
+            CheckResult {
+                findings: vec![],
+                notes,
+            }
+        };
+    }
+
+    let mut result = CheckResult::finding(Finding::new(
         "VG-ENV-001",
         "World-readable .env under /opt or /home",
         Severity::Medium,
@@ -64,7 +79,9 @@ pub fn world_readable_env(ctx: &CheckContext) -> CheckResult {
         evidence,
         "chmod 600 on world-readable .env files",
         vec![],
-    ))
+    ));
+    result.notes = notes;
+    result
 }
 
 #[cfg(test)]

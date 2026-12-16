@@ -71,7 +71,7 @@ fn ssh_key_is(ctx: &CheckContext, c: SshKeyCheck) -> CheckResult {
 pub fn ssh_exposure(ctx: &CheckContext) -> CheckResult {
     let ss_out = match ctx.cmd_or_mock("ss-lntup", "ss", &["-lntup"]) {
         CmdOutcome::Output(s) => s,
-        CmdOutcome::Missing(n) | CmdOutcome::Error(n) => {
+        CmdOutcome::Missing(n) | CmdOutcome::Error(n) | CmdOutcome::Timeout(n) => {
             return CheckResult::note(format!("VG-SSH-003: {n}"));
         }
     };
@@ -119,7 +119,7 @@ fn firewall_limits_ssh(ctx: &CheckContext) -> bool {
                 });
             }
         }
-        CmdOutcome::Missing(_) | CmdOutcome::Error(_) => {}
+        CmdOutcome::Missing(_) | CmdOutcome::Error(_) | CmdOutcome::Timeout(_) => {}
     }
     match ctx.cmd_or_mock("firewalld-active", "systemctl", &["is-active", "firewalld"]) {
         CmdOutcome::Output(s) if s.trim() == "active" => return true,
