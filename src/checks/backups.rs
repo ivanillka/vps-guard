@@ -106,13 +106,17 @@ mod tests {
 
     #[test]
     fn stale_backup_finding() {
-        let mut root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        root.push("tests/fixtures/host-a");
-        // Checkout mtime is "now"; force the backup older than 7 days.
-        let dump = root.join("var/backups/dump.sql");
+        // Private fixture: rewriting tracked mtimes dirties shared checkouts.
+        let tmp = std::env::temp_dir().join(format!("vps-guard-bak-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let bak = tmp.join("var/backups");
+        std::fs::create_dir_all(&bak).unwrap();
+        let dump = bak.join("dump.sql");
+        std::fs::write(&dump, "data\n").unwrap();
         let old = SystemTime::now() - Duration::from_secs(10 * 86_400);
         filetime_set_mtime(&dump, old);
-        let r = stale_or_missing(&CheckContext::new(&root));
+        let r = stale_or_missing(&CheckContext::new(&tmp));
+        let _ = std::fs::remove_dir_all(&tmp);
         assert_eq!(r.findings.len(), 1);
         assert_eq!(r.findings[0].id, "VG-BAK-001");
     }

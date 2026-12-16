@@ -216,14 +216,23 @@ pub enum CmdOutcome {
 }
 
 /// Spawn `program`, wait up to `timeout`, kill on expiry. stdin is /dev/null.
+///
+/// stdout/stderr are drained on reader threads so a child that writes more than
+/// the pipe buffer cannot block forever and be misreported as a timeout.
 pub fn run_cmd_with_timeout(program: &str, args: &[&str], timeout: Duration) -> CmdOutcome {
-    let mut child = match Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
     {
+        use std::os::unix::process::CommandExt;
+        // Own process group so timeout kill covers grandchildren (e.g. `sh -c`).
+        cmd.process_group(0);
+    }
+
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return CmdOutcome::Missing(format!("{program} not found"));
@@ -231,38 +240,68 @@ pub fn run_cmd_with_timeout(program: &str, args: &[&str], timeout: Duration) -> 
         Err(e) => return CmdOutcome::Error(format!("{program}: {e}")),
     };
 
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut out) = stdout {
+            let _ = out.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut err) = stderr {
+            let _ = err.read_to_end(&mut buf);
+        }
+        buf
+    });
+
     let deadline = Instant::now() + timeout;
-    loop {
+    let timed_out = loop {
         match child.try_wait() {
-            Ok(Some(_)) => {
-                let mut stdout = Vec::new();
-                let mut stderr = Vec::new();
-                if let Some(mut out) = child.stdout.take() {
-                    let _ = out.read_to_end(&mut stdout);
-                }
-                if let Some(mut err) = child.stderr.take() {
-                    let _ = err.read_to_end(&mut stderr);
-                }
-                let mut s = String::from_utf8_lossy(&stdout).into_owned();
-                if !stderr.is_empty() {
-                    if !s.is_empty() && !s.ends_with('\n') {
-                        s.push('\n');
-                    }
-                    s.push_str(&String::from_utf8_lossy(&stderr));
-                }
-                return CmdOutcome::Output(s);
-            }
+            Ok(Some(_)) => break false,
             Ok(None) => {
                 if Instant::now() >= deadline {
+                    #[cfg(unix)]
+                    {
+                        // Negative pid: signal the child's process group.
+                        unsafe {
+                            extern "C" {
+                                fn kill(pid: i32, sig: i32) -> i32;
+                            }
+                            let _ = kill(-(child.id() as i32), 9);
+                        }
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
-                    return CmdOutcome::Timeout(format!("{program} timed out after 5s"));
+                    break true;
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            Err(e) => return CmdOutcome::Error(format!("{program}: {e}")),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return CmdOutcome::Error(format!("{program}: {e}"));
+            }
         }
+    };
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    if timed_out {
+        return CmdOutcome::Timeout(format!("{program} timed out after {timeout:?}"));
     }
+
+    let mut s = String::from_utf8_lossy(&stdout).into_owned();
+    if !stderr.is_empty() {
+        if !s.is_empty() && !s.ends_with('\n') {
+            s.push('\n');
+        }
+        s.push_str(&String::from_utf8_lossy(&stderr));
+    }
+    CmdOutcome::Output(s)
 }
 
 pub struct CheckMeta {
@@ -629,8 +668,29 @@ mod tests {
     fn run_cmd_times_out() {
         let r = run_cmd_with_timeout("sleep", &["2"], Duration::from_millis(200));
         match r {
-            CmdOutcome::Timeout(msg) => assert!(msg.contains("timed out")),
+            CmdOutcome::Timeout(msg) => {
+                assert!(msg.contains("timed out"));
+                assert!(
+                    msg.contains("200ms"),
+                    "timeout text should reflect arg: {msg}"
+                );
+            }
             other => panic!("expected Timeout, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_cmd_large_stdout_does_not_timeout() {
+        // >64 KiB fills the pipe; without concurrent drain this would hang and
+        // be killed as Timeout.
+        let r = run_cmd_with_timeout(
+            "head",
+            &["-c", "200000", "/dev/zero"],
+            Duration::from_secs(5),
+        );
+        match r {
+            CmdOutcome::Output(s) => assert!(s.len() >= 200_000),
+            other => panic!("expected Output for large stdout, got {other:?}"),
         }
     }
 

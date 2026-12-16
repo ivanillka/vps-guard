@@ -104,14 +104,18 @@ mod tests {
 
     #[test]
     fn finds_world_writable_cron() {
-        let mut root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        root.push("tests/fixtures/host-a");
-        // Git does not store world-writable mode; set it for the check.
-        let evil = root.join("etc/cron.d/evil");
+        // Build a private fixture: chmod on tracked fixtures dirties the checkout.
+        let tmp = std::env::temp_dir().join(format!("vps-guard-cron-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let cron_d = tmp.join("etc/cron.d");
+        std::fs::create_dir_all(&cron_d).unwrap();
+        let evil = cron_d.join("evil");
+        std::fs::write(&evil, "* * * * * root /tmp/evil\n").unwrap();
         let mut perms = std::fs::metadata(&evil).unwrap().permissions();
         perms.set_mode(0o666);
         std::fs::set_permissions(&evil, perms).unwrap();
-        let r = world_writable(&CheckContext::new(&root));
+        let r = world_writable(&CheckContext::new(&tmp));
+        let _ = std::fs::remove_dir_all(&tmp);
         assert_eq!(r.findings.len(), 1);
         assert_eq!(r.findings[0].id, "VG-CRON-001");
     }

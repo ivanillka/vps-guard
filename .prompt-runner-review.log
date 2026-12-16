@@ -1,0 +1,558 @@
+Query: Review PR for prompt 254 (VPS Guard v0.1 runtime and CI) in repo 
+vps-guard on branch fix/v0-runtime-and-ci.
+Prompt acceptance criteria are in this file: 
+/home/ivanillka/Documents/IvanOS/90-Operations/Cline prompt 254 — VPS Guard v0.1
+runtime and CI.md
+The full prompt body is below.
+
+---
+**WORKSPACE - this is a ready git worktree**, branch `fix/v0-runtime-and-ci`, 
+already checked out where you were started. Work only in the current directory. 
+Never cd into or edit `/home/ivanillka/Projects/vps-guard`. Do **not** git 
+commit, push, or create branches - leave your edits in the working tree; the 
+harness runs the gates, commits as `ivanillka <ivanillka@gmail.com>`, and 
+pushes. Prove your work with `git diff --stat`.
+
+Real-host test of v0 on the operator box (Fedora, /home populated, no docker 
+wanted) found 3 defects + 1 repo gap. Fix all four.
+
+### A. `VG-ENV-001` hangs the whole audit on a real home directory (critical)
+
+`src/checks/mod.rs` `walk_files()` recurses via `p.is_dir()` / `p.is_file()` 
+which FOLLOW SYMLINKS, has no depth/entry cap, and is called on /opt and /home 
+by `VG-ENV-001` (`src/checks/env_files.rs`). On the operator host `vps-guard 
+audit` > 300 s with no child process (pure CPU spin: symlink loop + 
+node_modules/.cache trees). `audit --checks VG-ENV-001` alone hangs; every other
+check finishes in < 1 s.
+Fix:
+- `walk_files`: use `entry.file_type()` (no follow); skip symlinks entirely; 
+skip directory names `node_modules`, `.git`, `.cache`, `.npm`, `.cargo`, 
+`.rustup`, `target`, `.local`, `.venv`, `venv`, `__pycache__`, `dist`, `build`; 
+max depth 6; max visited entries 50_000 (stop and append a note line "walk 
+capped at 50000 entries" to the finding/context instead of silently truncating);
+never panic on permission errors.
+- `expand_glob` likewise: do not enter symlinked dirs.
+- Whole `vps-guard audit` on the operator host must finish in under 5 seconds 
+(measure with `time` and put the number in the PR body). Run it yourself: `cargo
+build --release && time ./target/release/vps-guard audit`.
+
+### B. Critical findings must always outrank high
+
+Scoring multiplies severity by exposure, so `VG-DOC-001` / `VG-USR-001` critical
+(100 x 0.6 local = 60) sort BELOW high (70) and `ONE FIX TODAY` picks a high 
+item. Fix the ordering: sort findings by severity rank desc (critical > high > 
+medium > low > info), then score desc, then id; `ONE FIX TODAY` = first in that 
+order. Keep the numeric score as displayed. Update fixtures/test expectation 
+(`tests/audit_json.rs` and any text golden): fixture host-a ONE FIX TODAY 
+becomes `VG-DOC-001`.
+Add a unit test: critical+local sorts before high+public.
+
+### C. Subprocess calls need a timeout
+
+`src/checks/mod.rs` `run_cmd` (the `Command::new(...).output()` at ~line 204) 
+can block forever (e.g. `ufw status` waiting, docker daemon hung). Give each 
+subprocess a 5 s timeout (spawn + poll `try_wait` loop, kill on timeout), 
+`stdin(Stdio::null())`, and treat a timeout as "check skipped with note". Add a 
+small unit test if feasible; no new dependencies (std only).
+
+### D. Repo hygiene + CI
+
+- Remove the accidentally committed `.prompt-runner-agent.log` from the repo 
+(`git rm`) and add it to `.gitignore` (also ignore `/target`).
+- Add `.github/workflows/ci.yml`: on `push` (all branches) and `pull_request` to
+`main`; ubuntu-latest; `actions/checkout@v4`; Rust stable toolchain with rustfmt
++ clippy components (e.g. `dtolnay/rust-toolchain@stable`); cache cargo 
+(`Swatinem/rust-cache@v2`); steps: `cargo fmt -- --check`, `cargo clippy 
+--all-targets -- -D warnings`, `cargo test`. Keep it one job so it reports a 
+single check named `ci`.
+
+### Validation
+`cargo fmt -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo 
+test` green; no em dashes in added lines. PR body: the `time 
+./target/release/vps-guard audit` result, before/after sort order of fixture 
+findings, and CI workflow file summary.
+
+### Hard rules
+Stop at the PR. Never merge, never deploy, never SSH. Never print or commit 
+secrets. Max 5 tries / 3 refinement passes then a draft PR listing what still 
+fails.
+---
+
+Inspect the branch diff in that repo (git diff 
+origin/main...fix/v0-runtime-and-ci) and reply with one line `VERDICT: APPROVE` 
+or `VERDICT: REQUEST_CHANGES` followed by at most 5 short bullet points.
+
+────────────────────────────────────────
+☤ Hermes
+I'll start by locating the repo and the prompt file.
+────────────────────────────────────────
+
+💻 $ ls -d ~/Projects/vps-guard ~/Documents/GitHub/vps-guard 2>/dev/null + 1 command  0.3s
+🔎 Find *254*  0.4s
+
+────────────────────────────────────────
+Read prompt file, check repo state and diff.
+∴ Thought for 0s
+────────────────────────────────────────
+
+📖 Read Cline prompt 254 — VPS Guard v0.1 runtime and CI.md
+💻 $ git status --short + 2 commands  0.1s
+
+────────────────────────────────────────
+The current repo is on main. The prompt said never cd into /home/ivanillka/Projects
+/vps-guard... but I'm reviewing, not implementing. I need the branch fix/v0-runtime
+-and-ci. I can use git diff origin/main...fix/v0-runtime-and-ci without checking out
+. Let me do that.
+∴ Thought for 0s
+────────────────────────────────────────
+
+💻 $ git log --oneline origin/main..origin/fix/v0-runtime-and-ci + 1 command  0.2s
+💻 $ git diff origin/main...origin/fix/v0-runtime-and-ci -- src/checks/mod.rs  0.2s
+
+────────────────────────────────────────
+Notable issues:
+
+1. run_cmd_with_timeout: `cmd.rs`: kill after timeout → "return CmdOutcome::Timeout
+(format!("{program} timed out after 5s"))" — hardcoded 5s in message even if different
+ timeout; minor. Also `CmdOutcome` lacks PartialEq — test uses `other => panic!("
+... {other:?}")` — requires Debug, which is derived. OK.
+
+2. Bigger issue: pipe deadlock. The child is spawned with stdout/stderr piped, and
+ we poll try_wait without reading the pipes until exit. If the child writes more than
+ the pipe buffer (~64KB) to stdout/stderr, it blocks forever and we never drain →
+ timeout at 5s, then kill. That means a verbose command gets killed at 5s and reported
+ as timeout. This is a real defect (classic deadlock). E.g. `docker ps`, `ss -tul
+pn`, `systemctl` output. Worth flagging. Severity: moderate — commands are typically
+ small, but `journalctl`/`ufw`? Possibly. It's a genuine issue to mention.
+
+3. `Instant` deadline fine but uses sleep poll; fine.
+
+4. Now check whether `walk_files` callers handle the returned bool and append note
+ "walk capped at 50000 entries". Need to check env_files.rs, backups.rs, cron.rs,
+ etc.
+
+5. Also `expand_glob`: they check `ft.is_dir() && !ft.is_symlink()` — fine, though
+ is_symlink already excludes dir via file_type; actually file_type() on a symlink
+ returns is_symlink true, is_dir false. So fine.
+
+Also walk_files: depth check `if depth < WALK_MAX_DEPTH` recurses with depth+1 — max
+ depth 6 levels. Fine.
+
+Note the `walk_files` signature change returns bool; check callers. Also check the
+ note appended.
+
+Let's look at the other files diff.
+∴ Thought for 2s
+────────────────────────────────────────
+
+💻 $ git diff origin/main...origin/fix/v0-runtime-and-ci -- src/checks/env_files.rs src/checks/backups.rs src/checks/cron.rs src/checks/firewall.rs src/checks/docker.rs src/checks/ports.rs src/checks/ssh.rs  0.2s
+💻 $ git diff origin/main...origin/fix/v0-runtime-and-ci -- src/main.rs tests/audit_json.rs .github/workflows/ci.yml .gitignore README.md  0.2s
+
+────────────────────────────────────────
+Now, several concerns:
+
+1. Test modifications that mutate fixture files in the repo working tree: `backups
+.rs` test sets mtime on tests/fixtures/host-a/var/backups/dump.sql (via git checkout
+ mtimes), `cron.rs` test chmods tests/fixtures/host-a/etc/cron.d/evil to 0o666. These
+ modify fixture files in the working tree — in CI, tests running in parallel: `aud
+it_json.rs` runs the binary against host-a fixture while unit tests chmod files, potentially
+ affecting results. Also mutating checked-in fixtures is bad practice (dirty working
+ tree, and the world-writable cron file persisting affects the audit test — actually
+ audit_json expects VG-CRON-001? Let's see). Also the backups test setting mtime to
+ 10 days ago persists on the working tree, so a subsequent `cargo test` run of the
+ binary against host-a may... Actually the audit_json test earlier expected some findings
+; if mtime is now old, VG-BAK-001 finding appears — was it expected? Let me check
+ whether the original tests passed before; the change was presumably because the original
+ test failed on fresh checkout (mtime = now). Hmm, so previously the fixture test
+ depended on checkout time. But mutating fixtures means the repo becomes dirty after
+ tests → CI or subsequent runs fail? Also parallel test execution race.
+
+Let me actually run the tests to see if green. The branch isn't checked out. I can
+ create a temporary worktree? That would write into the repo. Better: clone the repo
+ into a scratch dir at that branch and run tests. Let's do that: `git clone /home
+/ivanillka/Projects/vps-guard scratch` then fetch branch fix/v0-runtime-and-ci. But
+ it may have a worktree already elsewhere. Let's check `git worktree list`.
+
+2. `run_cmd_with_timeout` pipe deadlock: stdout/stderr piped but not drained until
+ exit. If output exceeds pipe buffer (64 KB), child blocks, try_wait never returns
+ Some, and after 5 s the child is killed and misreported as timeout. `docker ps -
+q` typically small, `ss -lntup` small; `ufw status verbose` small. Real risk though
+: `docker inspect` on many containers could be larger but still under 64K usually
+. Still a genuine correctness flaw worth flagging as the main issue. Is it a blocker
+? The prompt says "spawn + poll try_wait loop, kill on timeout" — the implementation
+ follows the literal spec, but pipes must be drained. Also the timeout message hard
+codes "5s" even for custom timeout (used in test with 200ms — test only asserts contains
+ "timed out"). Minor.
+
+3. Another issue: after kill, they don't read... fine.
+
+4. `run_cmd` in ctx: mock path etc. Timeout "check skipped with note" — firewall.rs
+: when both ufw and firewalld time out and evidence empty → returns note only (sk
+ipped). OK. But note in firewall: on Timeout they push note; if evidence is non-empty
+ (Missing) and not active, they still report finding high "No host firewall active
+" — acceptable-ish.
+
+Hmm, firewall.rs: `if evidence.is_empty() && !notes.is_empty()` returns note-only
+. But if ufw timed out and firewalld Missing, evidence has "firewalld not found" →
+ then it reports a High finding "No host firewall active" based partly on a timed
+-out ufw. Debatable; minor.
+
+5. `expand_glob`: check for the rest of expand_glob — only dirs. Fine. But does expand
+_glob handle patterns with no glob... irrelevant.
+
+6. Depth: max depth 6 — walk_files_inner starts depth 0 at the root, recursion `if
+ depth < WALK_MAX_DEPTH`, so directories up to 6 below root are entered. Fine.
+
+7. Note "walk capped at 50000 entries" — implemented in env_files, cron, backups.
+ OK.
+
+8. Env files: on cap they add note. Fine.
+
+9. CI: `on: push:` with empty mapping — in YAML, `push:` with nothing is null; GitHub
+ accepts `push:` with null? Typically people write `push:` which is null and GitHub
+ treats as all branches. Actually GitHub Actions docs: `on: push` works. With `push
+: ` empty it's null, that's accepted. Fine.
+
+10. `.gitignore`: added `/target` but `/target/` already exists — duplicate, harmless
+. And `.prompt-runner-agent.log` removed from repo, added to gitignore. Fine.
+
+11. test `audit_json.rs` text format check "ONE FIX TODAY: VG-DOC-001" — need to verify
+ text output format. Let's actually run the gates on a scratch clone to verify. Also
+ check pr body? Not available in repo; user says review PR. Maybe check if the PR
+ body claims timing under 5s — cannot verify without running on host. We can build
+ and run `time ./target/release/vps-guard audit` on this host — that's the operator
+ host maybe (Fedora, /home populated). That's a read-only check. Let's try in a scratch
+ worktree.
+
+Let me create a clone at /tmp? No — scratch dir is ~/.hermes/profiles/fotium/cache
+/scratch. Clone there.
+
+Also check `no em dashes in added lines` via git diff.
+
+Let's do these.
+∴ Thought for 4s
+────────────────────────────────────────
+
+💻 $ git worktree list + 3 commands  0.2s
+💻 $ SC=/home/ivanillka/.hermes/profiles/fotium/cache/scratch + 6 commands  0.3s
+
+────────────────────────────────────────
+Em dash grep printed nothing but exit 0 is odd (grep -n '^+' then grep -P... exit
+ code of second grep printed? "emdash-exit:0" is from echo $? after the pipeline...
+ actually `head` exit code. whatever - no lines printed so no em dashes.
+
+Now run gates in scratch clone.
+∴ Thought for 0s
+────────────────────────────────────────
+
+💻 $ cargo fmt -- --check + 2 commands  9.9s
+💻 $ cargo test + 1 command  7.9s
+
+────────────────────────────────────────
+Interesting: `git status --short` is clean after tests — so fixture mutations (ch
+mod 666, mtime) aren't showing? chmod of tests/fixtures/host-a/etc/cron.d/evil to
+ 666 — git status would show mode change? 100644 -> 100666, git tracks only executable
+ bit, so no change. mtime changes not tracked. But it does mutate the working tree
+'s file mode, making fixture world-writable persistently, which is the point of the
+ test but pollutes developer checkout and could affect other tests (audit_json expects
+? let's see: audit on host-a gives VG-CRON-001 finding already? since tests run in
+ parallel, the chmod may or may not be applied before audit runs). Wait — was VG-C
+RON-001 expected in the fixture? Let me check audit_json test and whether these tests
+ previously passed. In the base branch, did those tests fail? Let me check base: run
+ cargo test on main. Actually the diff shows they modified unit tests to set mtime
+/chmod because on a fresh clone the fixtures lacked those properties. But note the
+ audit integration test also runs against host-a and would be flaky: cron finding
+ only present if unit test's chmod happened first. Let's check ids asserted in audit
+_json and run the audit binary to see current state.
+
+Also note the fixtures directory: tests/fixtures/host-a... does the binary audit produce
+ VG-BAK-001? Let me run the audit against fixture and see output. And important: the
+ parallel-test race — running `cargo test` with `--test-threads=1` vs default. In
+ one run it passed. Let me check flakiness: run cargo test multiple times, and also
+ run `cargo test --test audit_json` alone (fresh clone where cron file is 644 and
+ mtime is now) to see if it fails. That's a real flakiness defect: integration test
+ depends on unit tests mutating fixtures.
+
+Let me test: fresh clone, `cargo test --test audit_json` alone.
+∴ Thought for 2s
+────────────────────────────────────────
+
+💻 $ SC=/home/ivanillka/.hermes/profiles/fotium/cache/scratch + 5 commands  11.7s
+
+────────────────────────────────────────
+Passes alone. Good — audit fixture doesn't require cron chmod. Now check whether the
+ base (main) tests passed too; not strictly needed.
+
+Now, verify requirement A measurement: build release and time the audit on this host
+. That's the operator host (Fedora, /home populated?). Let's build release in scratch
+ and time.
+∴ Thought for 0s
+────────────────────────────────────────
+
+💻 $ cargo build --release + 2 commands  25.0s
+
+────────────────────────────────────────
+Wait, default audit without --root: does it audit root "/"? It ran in 1.0s. But is
+ this the full audit against the real host (/home populated, /opt)? Let's check default
+ root and verify VG-ENV-001 ran. Run with output visible (dry, maybe shows findings
+). Careful about printing secrets — findings may list paths of .env files; not secrets
+ themselves. Just check timing and check list count.
+∴ Thought for 1s
+────────────────────────────────────────
+
+💻 $ time ./target/release/vps-guard audit --fail-on none --format json 2>/dev/null + 1 command  1.3s
+
+────────────────────────────────────────
+Hmm, findings sorted: medium first... VG-BAK-001, VG-ENV-001, VG-UPD-001 then low
+. Sorting by severity desc works. Root shows None in JSON maybe different key.
+
+Interesting: VG-ENV-001 finding at medium 24 — but wait, "walk capped at 50000 entries
+" not in findings; maybe cap not hit in ~1s? Walking /home and /opt with 50k cap —
+ 1 second suggests it hit... or /home isn't huge. Let's check the finding evidence
+ for VG-ENV-001 and whether notes are shown in JSON at top level. Check json keys
+.
+
+Also verify the JSON includes "notes". Let's inspect keys and the VG-ENV-001 entry
+ size (avoid printing secrets — evidence are paths, fine, but I'll print only count
+ and any note lines).
+
+More important: evaluate the pipe-deadlock concern. Test it: run `run_cmd_with_time
+out` equivalently by making a command that outputs >64KB. There's no CLI to trigger
+ directly, but mock? We can write a quick test in scratch clone to confirm: run `
+yes | head -c 200000`? Command must be a program: sh -c 'head -c 200000 /dev/zero
+ | tr "\0" "a"'. Let's test whether it times out at 5s.
+
+Actually the conclusion is certain from code: pipes are never drained until exit;
+ a child writing >64KB blocks. I can confirm with a small test in the scratch clone
+ (not modifying the branch). Quicker: write an independent reasoning plus check code
+ — but a concrete demo strengthens the review. Let's do a quick test using a temporary
+ test file in scratch clone.
+∴ Thought for 2s
+────────────────────────────────────────
+
+💻 $ mkdir -p tests + 3 commands  2.4s
+
+────────────────────────────────────────
+Confirmed the logic pattern deadlocks with >64KB output. So a verbose `docker inspect
+` (many containers) or a large `ss` output could exceed 64KB and get killed at 5s
+ and reported as Timeout → check skipped with note rather than a correct result. This
+ is a genuine defect worth REQUEST_CHANGES? Let's weigh: it's a partial regression
+ risk; prompt explicitly said "spawn + poll try_wait loop, kill on timeout". The literal
+ requested implementation has this hazard, but a competent fix drains pipes. Real
+-world: `docker ps -q` and `docker inspect` on a host with many containers: docker
+ inspect output is JSON with lots of fields; ~2-4KB per container → 64KB at ~20 containers
+. Plausible on a real host. This is a legitimate review finding: "run_cmd_with_time
+out never drains stdout/stderr while polling, so any command producing >64KB blocks
+ and is misreported as timeout; read pipes on a thread or use wait-timeout pattern
+."
+
+Any other issues?
+
+- `run_cmd_with_timeout` timeout message hardcodes "5s" regardless of timeout param
+; minor.
+- Also timeout kills only the direct child, not process group (e.g. sh -c children
+) — minor, but relevant for commands like `systemctl`? Not spawning shells. Minor
+.
+- After kill, they `child.wait()` and return Timeout without reaping grandchildren
+; fine.
+- Test `run_cmd_times_out` depends on `sleep` binary — ubuntu-latest has it; fine
+.
+
+- `walk_files` cap: note only when capped; but if capped mid walk, files collected
+ partially. Acceptable per spec.
+
+- Potential issue: env_files walk roots /opt and /home → depth 6; but the cap note
+ says "walk capped at 50000 entries" — good.
+
+- Skip list check uses file_name string exact match; fine.
+
+- Depth: does `walk_files` cap total entries across all roots? Per call resets visited
+ to 0 — each root has 50k cap. Fine.
+
+- `expand_glob`: did they skip symlinked dirs only; matches requirement.
+
+- B: sort by severity rank desc. Severity derives Ord with enum order? Need to verify
+ enum declaration order: Critical, High, Medium, Low, Info, and `#[derive(Partial
+Ord, Ord)]` — check src/checks/mod.rs top. Let's inspect. Also check README table
+ ordering and whether JSON/text output sort matches. Also the "then score desc, then
+ id" — cmp_findings has then_with title? no, id then none. Original had title tie
+break; fine.
+
+But wait: `findings.sort_by(cmp_findings)` — main also filters by min severity; ok
+.
+
+- Also: `one_fix_today` — is the ONE FIX TODAY computed from the sorted+filtered findings
+ list? In run_audit, is one_fix_today called with the filtered list? Previously the
+ filter min-severity applied. If min-severity high, then... fine.
+
+Let me check Severity enum order and run_audit around one_fix_today.
+
+- Test in backups: `stale_backup_finding` mutates the repo fixture mtime permanently
+ (working tree). Tests should not mutate checked-in fixtures — a repeated or parallel
+ run issue; also it makes `cargo test` order-dependent: once the fixture mtime is
+ old, the "missing or older" findings in the audit integration test change? Integ
+rations test passed. Does the audit on host-a now include VG-BAK-001 regardless? It
+ did include VG-BAK-001 in real audit. Hmm, in audit_json, does it assert something
+ about VG-BAK-001? If the unit test sets mtime old, the integration test's expectation
+ not tied. Fine, though it's a test-hygiene smell: mutating tracked fixtures in-place
+ (chmod 666 on etc/cron.d/evil persists). Not a blocker necessarily but worth a bullet
+.
+
+Actually wait, more importantly: does the audit integration test expect findings based
+ on fixture which the unit tests mutate? If `cargo test` runs unit tests in parallel
+ with audit_json, the chmod to 0666 may happen mid-run and could flip VG-CRON-001
+ in/out — but audit_json doesn't assert absence. Check audit_json fully.
+
+Let me read main.rs run_audit region and audit_json full and Severity enum.
+∴ Thought for 4s
+────────────────────────────────────────
+
+💻 $ sed -n 15,40p src/checks/mod.rs + 6 commands  0.1s
+
+────────────────────────────────────────
+B looks correct. Severity enum order Info<Low<Medium<High<Critical, so b.cmp(a) desc
+ = Critical first. Good.
+
+Now check the notes field in the JSON output type (does Audit output include notes
+? The prompt says append note line to finding/context). Check CheckResult / notes
+ serialization, and whether notes appear in json/text output. Check main.rs text render
+er for notes.
+
+Also confirm cap actually triggers and note surfaces — can test quickly with a synthetic
+ dir >50k entries? That takes a while to create 50k files; instead use env_files walk
+ on /home which maybe hit cap? It didn't report. Could test with a temp tree of 50
+k... too heavy. Alternatively inspect: walk_files returns capped bool; env_files pushes
+ note; check whether Audit's output includes notes per check. Let's grep notes in
+ main.rs and mod.rs.
+∴ Thought for 1s
+────────────────────────────────────────
+
+💻 $ grep -n "notes" src/main.rs src/checks/mod.rs
+
+────────────────────────────────────────
+Notes are surfaced at top-level. Good.
+
+Now check real audit time — 0.97s on this host. Wait, was this host's /home populated
+? Yes, presumably. Did VG-ENV-001 actually walk? It produced a finding VG-ENV-001
+ medium 24 → yes walked and found a world-readable .env. Good, under 5s.
+
+Also check git ignore: `/target` and `/target/` duplicate — trivial.
+
+CI: single job `ci`, workflow name ci. push all branches, pull_request to main. Good
+. Uses dtolnay/rust-toolchain@stable with components. Good. Note: no `permissions
+` block, fine.
+
+Remaining candidates for REQUEST_CHANGES:
+1. Pipe deadlock in run_cmd_with_timeout (real bug). Strong candidate.
+2. Tests mutate tracked fixtures in place (chmod 0666 on etc/cron.d/evil; set mtime
+ on dump.sql) — pollutes checkout; also `backups.rs` test mtime change is irreversible
+, making test non-idempotent? It's idempotent (sets older each time). But once mtime
+ is old, the fixture permanently has an old backup in the working tree, so `git status
+` unaffected. It leaks state into the developer workspace and into `audit_json` results
+; also after running tests once, a fresh `cargo test` run behaves differently. Mild
+. But it was necessary because git doesn't preserve mtime/mode — a reasonable work
+around. However modifying fixtures in-place during tests is flaky under parallel test
+ execution in the same workspace. Mention as minor.
+3. Timeout message hardcodes "5s" — minor nit; also `run_cmd` kills only direct child
+, not process group (e.g. a command whose child holds the pipe → wait() after kill
+ could hang? They call child.wait() after kill; if a grandchild holds stdout pipe
+ open... wait() waits only for direct child which is killed, so fine).
+4. Another: `CmdOutcome::Timeout` in docker.rs is mapped to Err("VG-DOC: ...") — the
+ prompt says "treat a timeout as check skipped with note". docker.rs returns error
+, and caller likely makes a note. Check docker.rs caller: does Err produce CheckResult
+::note or a finding? Let's check.
+
+Also firewall: on Timeout they push note; if ufw timed out and no other evidence →
+ returns note (skipped). Good.
+
+Check docker Err handling.
+∴ Thought for 2s
+────────────────────────────────────────
+
+💻 $ grep -n "containers(ctx)" -A6 src/checks/docker.rs
+💻 $ sed -n 20,36p src/checks/docker.rs
+
+────────────────────────────────────────
+Good: Err → note. Fine.
+
+Overall quality is solid: A, B, D done properly; C implemented but with the pipe-d
+raining bug (which is a real defect that can cause false timeouts/skipped checks on
+ hosts with verbose command output, e.g. docker inspect with many containers, and
+ also leaks nothing). Is that enough for REQUEST_CHANGES? The review criteria: correctness
+. A reviewer should flag this. The prompt said "spawn + poll try_wait loop, kill on
+ timeout" — implementer did exactly that. But real-world correctness: for `docker
+ inspect` with > ~20 containers, output could exceed 64KB → killed at 5s → check silently
+ skipped (note), losing critical VG-DOC findings. I'd say that warrants REQUEST_CH
+ANGES with a one-line fix (drain pipes via reader threads or use temp files for stdout
+/stderr).
+
+Also the timeout message hardcodes 5s and applies to custom timeout — trivial nit
+.
+
+Also test mutating fixtures: `cron.rs` test chmod 0666 on tracked fixture means running
+ `cargo test` leaves a world-writable file in the repo (and any later audit against
+ fixture sees VG-CRON-001). Slightly risky in CI? Only affects the runner workspace
+. Mention briefly.
+
+Let me verify whether the tests could interfere: run cargo test twice in same clone
+ in sequence and check for failures. Already ran once ok. Run `cargo test` again after
+ chmod persists (should still pass). Not necessary.
+
+Check also the PR body requirement: not visible to me. Can check GitHub PR? Only origin
+ local. `gh pr view`? Repo is ivanillka/vps-guard — maybe a fork local. Prompt asks
+ to inspect branch diff only. Fine.
+
+One more check: no em dashes in added lines — checked, none printed. Let me verify
+ more rigorously (JSON-safe) plus check the `.prompt-runner-agent.log` removal doesn
+'t leak contents in history (fine).
+
+Decision: REQUEST_CHANGES, with bullets:
+1. run_cmd_with_timeout never drains stdout/stderr pipes while polling: any command
+ writing >64KB blocks and is killed at 5s, misreported as Timeout → check silently
+ skipped (e.g. docker inspect with many containers). Fix: read pipes concurrently
+ (threads or temp files), or read while polling.
+2. Fixture-mutating unit tests (cron chmod 0666 on etc/cron.d/evil, backups set_m
+time on dump.sql) alter tracked fixtures in place in the shared workspace — order
+/parallel-run dependent, leaves world-writable foo in checkout; prefer a temp copy
+ (or #[ignore]-free temp fixture built in tempdir).
+3. Minor: timeout text hardcodes "5s" regardless of timeout arg; also only direct
+ child killed (no process group) — fine to note.
+
+Verified good: fmt/clippy/test green in a clean clone, release audit on this host
+ ~1.0s, sort/ONE FIX TODAY now severity-first with fixture expecting VG-DOC-001, walk
+ skips symlinks/limits depth+50k cap with note, CI single job, log removed + ignored
+, no em dashes.
+
+Max 5 short bullets. Limit: reply should be VERDICT line followed by at most 5 bullets
+. I can include verification positives but keep concise. Maybe combine: 2 issue bullets
+ + 1 bullet noting verification. Keep 4 bullets.
+
+Let me double check whether the requirement "max visited entries 50_000" — walk_files
+ resets per root; fine.
+
+Also check the `walk_files_skips_symlink_dirs` test doesn't test cap; fine.
+
+One more potential issue: `walk_files` skips symlinks entirely including file sym
+links — per spec.
+
+Clean up scratch? Fine to leave, but remove to be tidy. Also I created example file
+ in scratch repo removed. I'll leave clones; remove them.
+∴ Thought for 3s
+────────────────────────────────────────
+
+💻 $ rm -rf /home/ivanillka/.hermes/profiles/fotium/cache/scratch/vg-review /home/ivanillka/.hermes/profiles/fotium/cache/scratch/vg-review2 /home/ivanillka/.hermes/profiles/fotium/cache/scratch/audit.json + 1 command  0.4s
+
+────────────────────────────────────────
+☤ Hermes
+VERDICT: REQUEST_CHANGES- A, B and D look correct and verified in a clean clone of the branch: cargo fmt -- --check, cargo clippy --all-targets -- -D warnings and cargo test all pass, release vps-guard audit on this host finishes in ~1.0 s, ONE FIX TODAY is severity-first with the fixture expecting VG-DOC-001, symlinks/skip-list/depth-6/50k cap (with "walk capped at 50000 entries" note) are wired into env_files, cron and backups, CI is a single ci job, .prompt-runner-agent.log is removed and ignored, no em dashes in added lines.
+- Blocker in C: run_cmd_with_timeout sets stdout(Stdio::piped()) / stderr(Stdio::piped()) but never reads them while polling try_wait(), so any child that writes more than the ~64 KB pipe buffer blocks forever and gets killed at 5 s and misreported as Timeout (check silently skipped). Reproduced the pattern: a 200 KB stdout command is killed instead of completing; docker inspect over ~20 containers could hit this. Drain the pipes concurrently (reader threads or temp files) instead of only reading after exit.
+- Test hygiene: cron.rs::finds_world_writable_cron chmods the tracked fixture tests/fixtures/host-a/etc/cron.d/evil to 0666 and backups.rs::stale_backup_finding rewrites the mtime of tests/fixtures/host-a/var/backups/dump.sql in place. That permanently dirties the shared checkout (world-writable cron file leaks into any later audit run) and makes results depend on test ordering/parallelism; build the fixture case in a temp dir or restore state after the assertion.
+- Minor: CmdOutcome::Timeout(format!("{program} timed out after 5s")) hardcodes 5 s even when a custom timeout is passed, and only the direct child is killed (no process group) - worth a cleanup while touching this function.
+────────────────────────────────────────
+
+Resume this session with:
+  hermes --resume local-723b50bd9a2fc073bede884eed77c3d78032346f0e1e28ef6abfc4392b474688 -p fotium
+
+Session:        local-723b50bd9a2fc073bede884eed77c3d78032346f0e1e28ef6abfc4392b474688
+Duration:       1m 54s
+Messages:       40 (1 user, 38 tool calls)
