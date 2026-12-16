@@ -34,13 +34,15 @@ pub fn world_writable(ctx: &CheckContext) -> CheckResult {
     }
 
     let mut evidence = Vec::new();
+    let mut notes = Vec::new();
+    let mut walk_capped = false;
     let mut seen = std::collections::HashSet::new();
     for root in roots {
         let mut files = Vec::new();
         if root.is_file() {
             files.push(root);
-        } else {
-            walk_files(&root, &mut files);
+        } else if walk_files(&root, &mut files) {
+            walk_capped = true;
         }
         for f in files {
             let key = f.display().to_string();
@@ -67,11 +69,22 @@ pub fn world_writable(ctx: &CheckContext) -> CheckResult {
         }
     }
 
-    if evidence.is_empty() {
-        return CheckResult::empty();
+    if walk_capped {
+        notes.push("walk capped at 50000 entries".into());
     }
 
-    CheckResult::finding(Finding::new(
+    if evidence.is_empty() {
+        return if notes.is_empty() {
+            CheckResult::empty()
+        } else {
+            CheckResult {
+                findings: vec![],
+                notes,
+            }
+        };
+    }
+
+    let mut result = CheckResult::finding(Finding::new(
         "VG-CRON-001",
         "World-writable cron files",
         Severity::High,
@@ -79,18 +92,26 @@ pub fn world_writable(ctx: &CheckContext) -> CheckResult {
         evidence,
         "chmod o-w on world-writable cron files and directories",
         vec![],
-    ))
+    ));
+    result.notes = notes;
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn finds_world_writable_cron() {
         let mut root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         root.push("tests/fixtures/host-a");
-        let r = world_writable(&CheckContext::new(root));
+        // Git does not store world-writable mode; set it for the check.
+        let evil = root.join("etc/cron.d/evil");
+        let mut perms = std::fs::metadata(&evil).unwrap().permissions();
+        perms.set_mode(0o666);
+        std::fs::set_permissions(&evil, perms).unwrap();
+        let r = world_writable(&CheckContext::new(&root));
         assert_eq!(r.findings.len(), 1);
         assert_eq!(r.findings[0].id, "VG-CRON-001");
     }

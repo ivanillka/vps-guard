@@ -12,7 +12,7 @@ pub struct Listener {
 pub fn listening_ports(ctx: &CheckContext) -> CheckResult {
     let out = match ctx.cmd_or_mock("ss-lntup", "ss", &["-lntup"]) {
         CmdOutcome::Output(s) => s,
-        CmdOutcome::Missing(n) | CmdOutcome::Error(n) => {
+        CmdOutcome::Missing(n) | CmdOutcome::Error(n) | CmdOutcome::Timeout(n) => {
             return CheckResult::note(format!("VG-PORT-001: {n}"));
         }
     };

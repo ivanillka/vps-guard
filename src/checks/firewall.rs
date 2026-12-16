@@ -2,6 +2,7 @@ use super::{CheckContext, CheckResult, CmdOutcome, Exposure, Finding, Severity};
 
 pub fn no_firewall(ctx: &CheckContext) -> CheckResult {
     let mut evidence = Vec::new();
+    let mut notes = Vec::new();
     let mut ufw_active = false;
     let mut firewalld_active = false;
     let mut nft_has_rules = false;
@@ -17,6 +18,7 @@ pub fn no_firewall(ctx: &CheckContext) -> CheckResult {
         }
         CmdOutcome::Missing(n) => evidence.push(n),
         CmdOutcome::Error(n) => evidence.push(n),
+        CmdOutcome::Timeout(n) => notes.push(format!("VG-FW-001: {n}")),
     }
 
     match ctx.cmd_or_mock("firewalld-active", "systemctl", &["is-active", "firewalld"]) {
@@ -30,6 +32,7 @@ pub fn no_firewall(ctx: &CheckContext) -> CheckResult {
         }
         CmdOutcome::Missing(n) => evidence.push(n),
         CmdOutcome::Error(n) => evidence.push(n),
+        CmdOutcome::Timeout(n) => notes.push(format!("VG-FW-001: {n}")),
     }
 
     // No `nft` subprocess in v0: infer from mock capture or /etc/nftables.conf only.
@@ -65,14 +68,28 @@ pub fn no_firewall(ctx: &CheckContext) -> CheckResult {
     }
 
     if ufw_active || firewalld_active || nft_has_rules {
-        return CheckResult::empty();
+        return if notes.is_empty() {
+            CheckResult::empty()
+        } else {
+            CheckResult {
+                findings: vec![],
+                notes,
+            }
+        };
+    }
+
+    if evidence.is_empty() && !notes.is_empty() {
+        return CheckResult {
+            findings: vec![],
+            notes,
+        };
     }
 
     if evidence.is_empty() {
         evidence.push("no active host firewall detected".into());
     }
 
-    CheckResult::finding(Finding::new(
+    let mut result = CheckResult::finding(Finding::new(
         "VG-FW-001",
         "No host firewall active",
         Severity::High,
@@ -80,7 +97,9 @@ pub fn no_firewall(ctx: &CheckContext) -> CheckResult {
         evidence,
         "Enable a host firewall: ufw enable  (or start firewalld / add nft rules)",
         vec!["CIS 3.5".into()],
-    ))
+    ));
+    result.notes = notes;
+    result
 }
 
 fn first_status_line(s: &str, fallback: &str) -> String {
