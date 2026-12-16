@@ -1,0 +1,23 @@
+[package]
+name = "vps-guard"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+description = "Read-only local-first Linux VPS security audit agent"
+license = "MIT"
+readme = "README.md"
+
+[[bin]]
+name = "vps-guard"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = "z"

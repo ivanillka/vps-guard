@@ -1,0 +1,19 @@
+[
+  {
+    "Name": "/bad-app",
+    "Config": { "Image": "postgres:latest" },
+    "HostConfig": {
+      "Privileged": true,
+      "NetworkMode": "host",
+      "CapAdd": ["NET_ADMIN"]
+    },
+    "Mounts": [
+      { "Source": "/var/run/docker.sock", "Destination": "/var/run/docker.sock" }
+    ],
+    "NetworkSettings": {
+      "Ports": {
+        "5432/tcp": [ { "HostIp": "0.0.0.0", "HostPort": "5432" } ]
+      }
+    }
+  }
+]
