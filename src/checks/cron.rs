@@ -1,0 +1,97 @@
+use super::{
+    is_world_writable, walk_files, CheckContext, CheckResult, Exposure, Finding, Severity,
+};
+use std::path::PathBuf;
+
+pub fn world_writable(ctx: &CheckContext) -> CheckResult {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for pattern in [
+        "/etc/cron.d",
+        "/etc/cron.daily",
+        "/etc/cron.hourly",
+        "/etc/cron.weekly",
+        "/etc/cron.monthly",
+        "/var/spool/cron",
+        "/var/spool/cron/crontabs",
+    ] {
+        let p = ctx.path(pattern);
+        if p.exists() {
+            roots.push(p);
+        }
+    }
+    // Also check /etc/crontab itself and /etc/cron* files
+    let etc = ctx.path("/etc");
+    if etc.is_dir() {
+        if let Ok(rd) = std::fs::read_dir(&etc) {
+            for ent in rd.flatten() {
+                let name = ent.file_name();
+                let n = name.to_string_lossy();
+                if n == "crontab" || n.starts_with("cron") {
+                    roots.push(ent.path());
+                }
+            }
+        }
+    }
+
+    let mut evidence = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for root in roots {
+        let mut files = Vec::new();
+        if root.is_file() {
+            files.push(root);
+        } else {
+            walk_files(&root, &mut files);
+        }
+        for f in files {
+            let key = f.display().to_string();
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            match std::fs::metadata(&f) {
+                Ok(meta) => {
+                    if is_world_writable(&meta) {
+                        use std::os::unix::fs::PermissionsExt;
+                        evidence.push(format!(
+                            "{key} mode {:o}",
+                            meta.permissions().mode() & 0o777
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    return CheckResult::note(format!(
+                        "VG-CRON-001: permission denied on {key}; skipped"
+                    ));
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    if evidence.is_empty() {
+        return CheckResult::empty();
+    }
+
+    CheckResult::finding(Finding::new(
+        "VG-CRON-001",
+        "World-writable cron files",
+        Severity::High,
+        Exposure::Local,
+        evidence,
+        "chmod o-w on world-writable cron files and directories",
+        vec![],
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_world_writable_cron() {
+        let mut root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        root.push("tests/fixtures/host-a");
+        let r = world_writable(&CheckContext::new(root));
+        assert_eq!(r.findings.len(), 1);
+        assert_eq!(r.findings[0].id, "VG-CRON-001");
+    }
+}
