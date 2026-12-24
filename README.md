@@ -4,9 +4,16 @@ Read-only, local-first security audit for **one Linux VPS**. Prints prioritized 
 
 ## Install
 
+Download `vps-guard-x86_64-linux` and `vps-guard-x86_64-linux.sha256` from [Releases](https://github.com/ivanillka/vps-guard/releases). The binary is static, read-only, and needs no root.
+
 ```bash
-cargo install --path .
+sha256sum -c vps-guard-x86_64-linux.sha256
+chmod +x vps-guard-x86_64-linux
+mv vps-guard-x86_64-linux ~/.local/bin/vps-guard   # or /usr/local/bin
+vps-guard audit
 ```
+
+For development, `cargo install --path .` also works.
 
 ## Usage
 

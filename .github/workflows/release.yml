@@ -1,0 +1,56 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt -- --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - run: cargo build --release
+      - name: Package binary
+        run: |
+          set -euo pipefail
+          asset=vps-guard-x86_64-linux
+          if rustup target add x86_64-unknown-linux-musl \
+            && cargo build --release --target x86_64-unknown-linux-musl 2>/dev/null; then
+            cp target/x86_64-unknown-linux-musl/release/vps-guard "$asset"
+          else
+            cp target/release/vps-guard "$asset"
+          fi
+          sha256sum "$asset" > "${asset}.sha256"
+      - name: Changelog notes
+        run: |
+          set -euo pipefail
+          ver="${GITHUB_REF_NAME#v}"
+          awk -v ver="$ver" '
+            /^## / {
+              if (found) { exit }
+              if (substr($0, 4, length(ver)) == ver) { found = 1; next }
+            }
+            found { print }
+          ' CHANGELOG.md > release-notes.md
+          test -s release-notes.md
+      - name: GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" \
+            --title "$GITHUB_REF_NAME" \
+            --notes-file release-notes.md \
+            vps-guard-x86_64-linux \
+            vps-guard-x86_64-linux.sha256
