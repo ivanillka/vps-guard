@@ -1,6 +1,6 @@
 [package]
 name = "vps-guard"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.100"
 description = "Read-only local-first Linux VPS security audit agent"

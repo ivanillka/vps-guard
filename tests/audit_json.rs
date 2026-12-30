@@ -26,7 +26,7 @@ fn audit_root_fixtures_json() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     let v: serde_json::Value = serde_json::from_str(&stdout).expect("json");
-    assert!(v.get("version").is_some());
+    assert_eq!(v.get("version").and_then(|x| x.as_str()), Some("0.2.0"));
     assert!(v.get("host").is_some());
     assert!(v.get("generated_at").is_some());
     assert!(v.get("checks_run").unwrap().as_array().unwrap().len() >= 20);
